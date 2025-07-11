@@ -1,7 +1,16 @@
-import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Bot, Hammer, ToggleLeft, ToggleRight } from 'lucide-react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  useMemo,
+  useRef,
+} from 'react';
+import { Hammer } from 'lucide-react';
 import { makeRequest } from '@/lib/api.ts';
 import { MarkdownRenderer } from '@/components/ui/markdown-renderer.tsx';
+import { applyPatch, type Operation } from 'fast-json-patch';
+import { cn } from '@/lib/utils.ts';
 import type {
   ApiResponse,
   ExecutionProcess,
@@ -9,6 +18,20 @@ import type {
   NormalizedEntry,
   WorktreeDiff,
 } from 'shared/types.ts';
+
+// Extended response type that includes WAL for resumable streaming
+interface NormalizedConversationWithWal {
+  entries: NormalizedEntry[];
+  session_id?: string | null;
+  executor_type: string;
+  prompt?: string | null;
+  summary?: string | null;
+  // WAL patches for ongoing streams (only present if execution is still running)
+  wal?: Array<{
+    batch_id: number;
+    patches: Operation[];
+  }> | null;
+}
 import { TaskDetailsContext } from '@/components/context/taskDetailsContext.ts';
 import DisplayConversationEntry from '@/components/tasks/TaskDetails/DisplayConversationEntry.tsx';
 
@@ -20,97 +43,6 @@ interface NormalizedConversationViewerProps {
   diffDeletable?: boolean;
 }
 
-// Configuration for Gemini message clustering
-const GEMINI_CLUSTERING_CONFIG = {
-  enabled: true,
-  maxClusterSize: 5000, // Maximum characters per cluster
-  maxClusterCount: 50, // Maximum number of messages to cluster together
-  minClusterSize: 2, // Minimum number of messages to consider clustering
-};
-
-/**
- * Utility function to cluster adjacent assistant messages for Gemini executor.
- *
- * This function merges consecutive assistant messages into larger chunks to improve
- * readability while preserving the progressive nature of Gemini's output.
- *
- * Clustering rules:
- * - Only assistant messages are clustered together
- * - Non-assistant messages (errors, tool use, etc.) break clustering
- * - Clusters are limited by size (characters) and count (number of messages)
- * - Requires minimum of 2 messages to form a cluster
- * - Original content and formatting is preserved
- *
- * @param entries - Original conversation entries
- * @param enabled - Whether clustering is enabled
- * @returns - Processed entries with clustering applied
- */
-const clusterGeminiMessages = (
-  entries: NormalizedEntry[],
-  enabled: boolean
-): NormalizedEntry[] => {
-  if (!enabled) {
-    return entries;
-  }
-
-  const clustered: NormalizedEntry[] = [];
-  let currentCluster: NormalizedEntry[] = [];
-
-  const flushCluster = () => {
-    if (currentCluster.length === 0) return;
-
-    if (currentCluster.length < GEMINI_CLUSTERING_CONFIG.minClusterSize) {
-      // Not enough messages to cluster, add them individually
-      clustered.push(...currentCluster);
-    } else {
-      // Merge multiple messages into one
-      // Join with newlines to preserve message boundaries and readability
-      const mergedContent = currentCluster
-        .map((entry) => entry.content)
-        .join('\n');
-
-      const mergedEntry: NormalizedEntry = {
-        timestamp: currentCluster[0].timestamp, // Use timestamp of first message
-        entry_type: currentCluster[0].entry_type,
-        content: mergedContent,
-      };
-      clustered.push(mergedEntry);
-    }
-    currentCluster = [];
-  };
-
-  for (const entry of entries) {
-    const isAssistantMessage = entry.entry_type.type === 'assistant_message';
-
-    if (isAssistantMessage) {
-      // Check if we can add to current cluster
-      const wouldExceedSize =
-        currentCluster.length > 0 &&
-        currentCluster.map((e) => e.content).join('').length +
-          entry.content.length >
-          GEMINI_CLUSTERING_CONFIG.maxClusterSize;
-      const wouldExceedCount =
-        currentCluster.length >= GEMINI_CLUSTERING_CONFIG.maxClusterCount;
-
-      if (wouldExceedSize || wouldExceedCount) {
-        // Flush current cluster and start new one
-        flushCluster();
-      }
-
-      currentCluster.push(entry);
-    } else {
-      // Non-assistant message, flush current cluster and add this message separately
-      flushCluster();
-      clustered.push(entry);
-    }
-  }
-
-  // Flush any remaining cluster
-  flushCluster();
-
-  return clustered;
-};
-
 export function NormalizedConversationViewer({
   executionProcess,
   diffDeletable,
@@ -121,12 +53,179 @@ export function NormalizedConversationViewer({
     useState<NormalizedConversation | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [clusteringEnabled, setClusteringEnabled] = useState(
-    GEMINI_CLUSTERING_CONFIG.enabled
+
+  // SSE Connection Manager - production-ready with reconnection and resilience
+  const sseManagerRef = useRef<{
+    connection: EventSource | null;
+    isActive: boolean;
+    highestBatchId: number;
+    reconnectAttempts: number;
+    reconnectTimeout: number | null;
+    processId: string;
+    processStatus: string;
+    isStrictModeSecondMount: boolean;
+  }>({
+    connection: null,
+    isActive: false,
+    highestBatchId: 0,
+    reconnectAttempts: 0,
+    reconnectTimeout: null,
+    processId: executionProcess.id,
+    processStatus: executionProcess.status,
+    isStrictModeSecondMount: false,
+  });
+
+  // SSE Connection Manager with Production-Ready Resilience
+  const createSSEConnection = useCallback(
+    (processId: string, projectId: string): EventSource => {
+      const url = `/api/projects/${projectId}/execution-processes/${processId}/normalized-logs/stream`;
+      console.log(`🚀 SSE: Creating connection for process ${processId}`);
+      return new EventSource(url);
+    },
+    []
   );
+
+  const scheduleReconnect = useCallback(
+    (processId: string, projectId: string) => {
+      const manager = sseManagerRef.current;
+
+      // Clear any existing reconnection timeout
+      if (manager.reconnectTimeout) {
+        clearTimeout(manager.reconnectTimeout);
+      }
+
+      // Exponential backoff: 1s, 2s, 4s, 8s, max 30s
+      const delay = Math.min(
+        1000 * Math.pow(2, manager.reconnectAttempts),
+        30000
+      );
+      manager.reconnectAttempts++;
+
+      console.log(
+        `🔄 SSE: Scheduling reconnect attempt ${manager.reconnectAttempts} in ${delay}ms`
+      );
+
+      manager.reconnectTimeout = window.setTimeout(() => {
+        if (manager.processStatus === 'running') {
+          console.log(`🔄 SSE: Attempting reconnect for ${processId}`);
+          establishSSEConnection(processId, projectId);
+        }
+      }, delay);
+    },
+    []
+  );
+
+  const establishSSEConnection = useCallback(
+    (processId: string, projectId: string) => {
+      const manager = sseManagerRef.current;
+
+      // Close existing connection if any
+      if (manager.connection) {
+        manager.connection.close();
+        manager.connection = null;
+        manager.isActive = false;
+      }
+
+      const es = createSSEConnection(processId, projectId);
+      manager.connection = es;
+
+      es.onopen = () => {
+        console.log(`✅ SSE: Connected to ${processId}`);
+        manager.isActive = true;
+        manager.reconnectAttempts = 0; // Reset on successful connection
+
+        if (manager.reconnectTimeout) {
+          clearTimeout(manager.reconnectTimeout);
+          manager.reconnectTimeout = null;
+        }
+      };
+
+      es.addEventListener('patch', (evt) => {
+        try {
+          const batchData = JSON.parse((evt as MessageEvent).data);
+          const { batch_id, patches } = batchData;
+
+          // Skip duplicates - use manager's batch tracking
+          if (batch_id && batch_id <= manager.highestBatchId) {
+            console.log(
+              `⏭️ SSE: Skipping duplicate batch_id=${batch_id} (current=${manager.highestBatchId})`
+            );
+            return;
+          }
+
+          // Update cursor BEFORE processing
+          if (batch_id) {
+            manager.highestBatchId = batch_id;
+            console.log(`📍 SSE: Processing batch_id=${batch_id}`);
+          }
+
+          setConversation((prev) => {
+            if (!prev) return prev;
+
+            try {
+              const updated = applyPatch(
+                JSON.parse(JSON.stringify(prev)),
+                patches
+              ).newDocument as NormalizedConversation;
+
+              updated.entries = updated.entries.filter(Boolean);
+
+              console.log(
+                `🔧 SSE: Applied batch_id=${batch_id}, entries: ${updated.entries.length}`
+              );
+
+              if (onConversationUpdate) {
+                setTimeout(onConversationUpdate, 0);
+              }
+
+              return updated;
+            } catch (patchError) {
+              console.warn('❌ SSE: Patch failed:', patchError);
+              // Reset cursor on failure
+              if (batch_id && batch_id > 0) {
+                manager.highestBatchId = batch_id - 1;
+              }
+              return prev;
+            }
+          });
+        } catch (e) {
+          console.warn('❌ SSE: Parse failed:', e);
+        }
+      });
+
+      es.onerror = () => {
+        console.warn(`🔌 SSE: Connection lost for ${processId}`);
+        manager.connection = null;
+        manager.isActive = false;
+
+        // Only attempt reconnection if process is still running
+        if (manager.processStatus === 'running') {
+          scheduleReconnect(processId, projectId);
+        }
+      };
+
+      return es;
+    },
+    [createSSEConnection, scheduleReconnect, onConversationUpdate]
+  );
+
+  // Helper functions for SSE manager
+  const getConnection = () => sseManagerRef.current.connection;
+  const isSSEActive = () => sseManagerRef.current.isActive;
+  const setProcessId = (id: string) => {
+    sseManagerRef.current.processId = id;
+  };
+  const setProcessStatus = (status: string) => {
+    sseManagerRef.current.processStatus = status;
+  };
 
   const fetchNormalizedLogs = useCallback(
     async (isPolling = false) => {
+      // Don't fetch if SSE is active for running process
+      if (isSSEActive() && executionProcess.status === 'running') {
+        return;
+      }
+
       try {
         if (!isPolling) {
           setLoading(true);
@@ -138,21 +237,35 @@ export function NormalizedConversationViewer({
         );
 
         if (response.ok) {
-          const result: ApiResponse<NormalizedConversation> =
+          const result: ApiResponse<NormalizedConversationWithWal> =
             await response.json();
           if (result.success && result.data) {
+            const data = result.data;
+
             setConversation((prev) => {
-              // Only update if content actually changed
+              const newConversation: NormalizedConversation = {
+                entries: data.entries.filter(Boolean),
+                session_id: data.session_id ?? null,
+                executor_type: data.executor_type,
+                prompt: data.prompt ?? null,
+                summary: data.summary ?? null,
+              };
+
+              if (!isPolling) {
+                console.log(
+                  `📄 Loaded ${newConversation.entries.length} entries`
+                );
+              }
+
+              // Only update if content changed
               if (
                 !prev ||
-                JSON.stringify(prev) !== JSON.stringify(result.data)
+                JSON.stringify(prev) !== JSON.stringify(newConversation)
               ) {
-                // Notify parent component of conversation update
                 if (onConversationUpdate) {
-                  // Use setTimeout to ensure state update happens first
                   setTimeout(onConversationUpdate, 0);
                 }
-                return result.data;
+                return newConversation;
               }
               return prev;
             });
@@ -166,7 +279,7 @@ export function NormalizedConversationViewer({
       } catch (err) {
         if (!isPolling) {
           setError(
-            `Error fetching logs: ${err instanceof Error ? err.message : 'Unknown error'}`
+            `Error: ${err instanceof Error ? err.message : 'Unknown error'}`
           );
         }
       } finally {
@@ -175,7 +288,7 @@ export function NormalizedConversationViewer({
         }
       }
     },
-    [executionProcess.id, projectId, onConversationUpdate]
+    [executionProcess.id, projectId, onConversationUpdate] // Removed problematic deps
   );
 
   // Initial fetch
@@ -183,36 +296,146 @@ export function NormalizedConversationViewer({
     fetchNormalizedLogs();
   }, [fetchNormalizedLogs]);
 
-  // Auto-refresh every 2 seconds when process is running
+  // Process change detection and cleanup
   useEffect(() => {
-    if (executionProcess.status === 'running') {
-      const interval = setInterval(() => {
-        fetchNormalizedLogs(true);
-      }, 2000);
+    const currentProcessId = executionProcess.id;
+    const currentStatus = executionProcess.status;
 
-      return () => clearInterval(interval);
+    // Update manager state
+    setProcessId(currentProcessId);
+    setProcessStatus(currentStatus);
+
+    // Close existing SSE if process changed or status changed to non-running
+    const connection = getConnection();
+    if (connection && currentStatus !== 'running') {
+      console.log(`🔌 SSE: Closing connection - process now ${currentStatus}`);
+      connection.close();
+      sseManagerRef.current.connection = null;
+      sseManagerRef.current.isActive = false;
     }
+  }, [executionProcess.id, executionProcess.status]);
+
+  // SSE connection management for running processes with resilience
+  useEffect(() => {
+    const manager = sseManagerRef.current;
+
+    // Only SSE for running processes
+    if (executionProcess.status !== 'running') {
+      console.log(`🚫 SSE: Process ${executionProcess.status}, no SSE needed`);
+
+      // Clean up any existing connection
+      if (manager.connection) {
+        manager.connection.close();
+        manager.connection = null;
+        manager.isActive = false;
+      }
+
+      // Clear reconnection timeout
+      if (manager.reconnectTimeout) {
+        clearTimeout(manager.reconnectTimeout);
+        manager.reconnectTimeout = null;
+      }
+
+      return;
+    }
+
+    // React Strict Mode guard - prevent duplicate SSE connections during dev double-mount
+    if (manager.isStrictModeSecondMount) {
+      console.log(
+        `🛡️  SSE: Strict Mode second mount - skipping duplicate connection`
+      );
+      return;
+    }
+    manager.isStrictModeSecondMount = true;
+
+    // Check if connection already exists for same process ID
+    if (manager.connection && manager.processId === executionProcess.id) {
+      console.log(
+        `⚠️  SSE: Connection already exists for ${executionProcess.id}, reusing`
+      );
+      return;
+    }
+
+    // Process changed - close existing and reset state
+    if (manager.connection && manager.processId !== executionProcess.id) {
+      console.log(
+        `🔄 SSE: Switching from ${manager.processId} to ${executionProcess.id}`
+      );
+      manager.connection.close();
+      manager.connection = null;
+      manager.isActive = false;
+      manager.highestBatchId = 0; // Reset cursor for new process
+      manager.reconnectAttempts = 0;
+
+      if (manager.reconnectTimeout) {
+        clearTimeout(manager.reconnectTimeout);
+        manager.reconnectTimeout = null;
+      }
+    }
+
+    // Update manager state
+    manager.processId = executionProcess.id;
+    manager.processStatus = executionProcess.status;
+
+    // Establish new connection
+    establishSSEConnection(executionProcess.id, projectId);
+
+    return () => {
+      console.log(`🔌 SSE: Cleanup connection for ${executionProcess.id}`);
+
+      // Reset Strict Mode guard for potential remount
+      manager.isStrictModeSecondMount = false;
+
+      // Close connection if it belongs to this effect
+      if (manager.connection && manager.processId === executionProcess.id) {
+        manager.connection.close();
+        manager.connection = null;
+        manager.isActive = false;
+      }
+
+      // Clear any pending reconnection
+      if (manager.reconnectTimeout) {
+        clearTimeout(manager.reconnectTimeout);
+        manager.reconnectTimeout = null;
+      }
+    };
+  }, [executionProcess.id, projectId, establishSSEConnection]);
+
+  // Polling for finished processes only - no overlap with SSE
+  useEffect(() => {
+    // Skip if process is running or SSE is active
+    if (executionProcess.status === 'running' || isSSEActive()) {
+      return;
+    }
+
+    console.log(
+      `🔄 POLL: Starting for finished process (${executionProcess.status})`
+    );
+
+    // Initial fetch for finished processes
+    fetchNormalizedLogs();
+
+    // Slower polling for finished processes
+    const interval = setInterval(() => {
+      fetchNormalizedLogs(true);
+    }, 10000);
+
+    return () => {
+      console.log(`⏹️  POLL: Stopping for ${executionProcess.status}`);
+      clearInterval(interval);
+    };
   }, [executionProcess.status, fetchNormalizedLogs]);
 
-  // Apply clustering for Gemini executor conversations
-  const isGeminiExecutor = useMemo(
-    () => conversation?.executor_type === 'gemini',
-    [conversation?.executor_type]
-  );
-  const hasAssistantMessages = useMemo(
-    () =>
-      conversation?.entries.some(
-        (entry) => entry.entry_type.type === 'assistant_message'
-      ),
-    [conversation?.entries]
-  );
-  const displayEntries = useMemo(
-    () =>
-      isGeminiExecutor && conversation?.entries
-        ? clusterGeminiMessages(conversation.entries, clusteringEnabled)
-        : conversation?.entries || [],
-    [isGeminiExecutor, conversation?.entries, clusteringEnabled]
-  );
+  // Memoize display entries to avoid unnecessary re-renders
+  // MUST be called before any conditional returns to follow Rules of Hooks
+  const displayEntries = useMemo(() => {
+    if (!conversation) return [];
+
+    // Filter out any null entries that may have been created by duplicate patch application
+    return conversation.entries.filter((entry): entry is NormalizedEntry =>
+      Boolean(entry && (entry as NormalizedEntry).entry_type)
+    );
+  }, [conversation]);
 
   if (loading) {
     return (
@@ -245,50 +468,17 @@ export function NormalizedConversationViewer({
 
   return (
     <div>
-      {/* Display clustering controls for Gemini */}
-      {isGeminiExecutor && hasAssistantMessages && (
-        <div className="mb-4 p-2 bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-md">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-xs text-blue-700 dark:text-blue-300">
-              <Bot className="h-3 w-3" />
-              <span>
-                {clusteringEnabled &&
-                displayEntries.length !== conversation.entries.length
-                  ? `Messages clustered for better readability (${conversation.entries.length} → ${displayEntries.length} messages)`
-                  : 'Gemini message clustering'}
-              </span>
-            </div>
-            <button
-              onClick={() => setClusteringEnabled(!clusteringEnabled)}
-              className="flex items-center gap-1 text-xs text-blue-700 dark:text-blue-300 hover:text-blue-800 dark:hover:text-blue-200 transition-colors"
-              title={
-                clusteringEnabled
-                  ? 'Disable message clustering'
-                  : 'Enable message clustering'
-              }
-            >
-              {clusteringEnabled ? (
-                <ToggleRight className="h-4 w-4" />
-              ) : (
-                <ToggleLeft className="h-4 w-4" />
-              )}
-              <span>{clusteringEnabled ? 'ON' : 'OFF'}</span>
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Display prompt if available */}
       {conversation.prompt && (
-        <div className="flex items-start gap-3">
-          <div className="flex-shrink-0 mt-1">
-            <Hammer className="h-4 w-4 text-blue-600" />
+        <div className={cn('flex items-start gap-3')}>
+          <div className={cn('flex-shrink-0 mt-1')}>
+            <Hammer className={cn('h-4 w-4 text-blue-600')} />
           </div>
-          <div className="flex-1 min-w-0">
-            <div className="text-sm whitespace-pre-wrap text-foreground">
+          <div className={cn('flex-1 min-w-0')}>
+            <div className={cn('text-sm whitespace-pre-wrap text-foreground')}>
               <MarkdownRenderer
                 content={conversation.prompt}
-                className="whitespace-pre-wrap break-words"
+                className={cn('whitespace-pre-wrap break-words')}
               />
             </div>
           </div>
@@ -296,7 +486,7 @@ export function NormalizedConversationViewer({
       )}
 
       {/* Display conversation entries */}
-      <div className="space-y-2">
+      <div className={cn('space-y-2')}>
         {displayEntries.map((entry, index) => (
           <DisplayConversationEntry
             key={index}

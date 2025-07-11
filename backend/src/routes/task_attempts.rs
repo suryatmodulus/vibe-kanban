@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    executor::{ExecutorConfig, NormalizedConversation, NormalizedEntry, NormalizedEntryType},
+    executor::{
+        stream_support::{PatchBatch, StreamSupport},
+        ExecutorConfig, NormalizedConversation, NormalizedEntry, NormalizedEntryType,
+    },
     models::{
         config::Config,
         execution_process::{ExecutionProcess, ExecutionProcessStatus, ExecutionProcessSummary},
@@ -44,6 +47,29 @@ pub struct FollowUpResponse {
     pub message: String,
     pub actual_attempt_id: Uuid,
     pub created_new_attempt: bool,
+}
+/// Extended response for normalized logs that includes WAL for resumable streaming
+#[derive(Debug, Serialize)]
+pub struct NormalizedConversationWithWal {
+    #[serde(flatten)]
+    pub conversation: NormalizedConversation,
+    /// WAL patches for ongoing streams (only present if execution is still running)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wal: Option<Vec<PatchBatch>>,
+}
+
+impl NormalizedConversationWithWal {
+    pub fn from_conversation(conversation: NormalizedConversation) -> Self {
+        Self {
+            conversation,
+            wal: None,
+        }
+    }
+
+    pub fn with_wal(mut self, wal: Vec<PatchBatch>) -> Self {
+        self.wal = Some(wal);
+        self
+    }
 }
 
 pub async fn get_task_attempts(
@@ -900,6 +926,11 @@ pub struct DeleteFileQuery {
     file_path: String,
 }
 
+#[derive(serde::Deserialize)]
+pub struct LogsQuery {
+    since_batch_id: Option<u64>,
+}
+
 #[axum::debug_handler]
 pub async fn delete_task_attempt_file(
     Path((project_id, task_id, attempt_id)): Path<(Uuid, Uuid, Uuid)>,
@@ -1130,8 +1161,9 @@ pub async fn get_task_attempt_execution_state(
 
 pub async fn get_execution_process_normalized_logs(
     Path((project_id, process_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<LogsQuery>,
     State(app_state): State<AppState>,
-) -> Result<ResponseJson<ApiResponse<NormalizedConversation>>, StatusCode> {
+) -> Result<ResponseJson<ApiResponse<NormalizedConversationWithWal>>, StatusCode> {
     // Get the execution process and verify it belongs to the correct project
     let process = match ExecutionProcess::find_by_id(&app_state.db_pool, process_id).await {
         Ok(Some(process)) => process,
@@ -1182,20 +1214,41 @@ pub async fn get_execution_process_normalized_logs(
     let has_stderr =
         process.stderr.is_some() && !process.stderr.as_ref().unwrap().trim().is_empty();
 
-    // If the process is still running and has no stdout/stderr, return empty logs
+    // If the process is still running and has no stdout/stderr, return empty logs with WAL if available
     if process.status == ExecutionProcessStatus::Running && !has_stdout && !has_stderr {
+        let empty_conversation = NormalizedConversation {
+            entries: vec![],
+            session_id: None,
+            executor_type: process
+                .executor_type
+                .clone()
+                .unwrap_or("unknown".to_string()),
+            prompt: executor_session.as_ref().and_then(|s| s.prompt.clone()),
+            summary: executor_session.as_ref().and_then(|s| s.summary.clone()),
+        };
+
+        let mut response = NormalizedConversationWithWal::from_conversation(empty_conversation);
+
+        // Include WAL data if process is running and has Gemini executor type
+        if process.status == ExecutionProcessStatus::Running
+            && process.executor_type.as_deref() == Some("gemini")
+        {
+            if let Some(wal_batches) =
+                StreamSupport::get_wal_batches(process_id, query.since_batch_id)
+            {
+                response = response.with_wal(wal_batches);
+                tracing::debug!(
+                    "Including {} WAL batches for running process {} (since_batch_id: {:?})",
+                    response.wal.as_ref().map_or(0, |w| w.len()),
+                    process_id,
+                    query.since_batch_id
+                );
+            }
+        }
+
         return Ok(ResponseJson(ApiResponse {
             success: true,
-            data: Some(NormalizedConversation {
-                entries: vec![],
-                session_id: None,
-                executor_type: process
-                    .executor_type
-                    .clone()
-                    .unwrap_or("unknown".to_string()),
-                prompt: executor_session.as_ref().and_then(|s| s.prompt.clone()),
-                summary: executor_session.as_ref().and_then(|s| s.summary.clone()),
-            }),
+            data: Some(response),
             message: None,
         }));
     }
@@ -1334,9 +1387,27 @@ pub async fn get_execution_process_normalized_logs(
         summary: executor_session.as_ref().and_then(|s| s.summary.clone()),
     };
 
+    let mut response = NormalizedConversationWithWal::from_conversation(normalized_conversation);
+
+    // Include WAL data if process is running and has Gemini executor type
+    if process.status == ExecutionProcessStatus::Running
+        && process.executor_type.as_deref() == Some("gemini")
+    {
+        if let Some(wal_batches) = StreamSupport::get_wal_batches(process_id, query.since_batch_id)
+        {
+            response = response.with_wal(wal_batches);
+            tracing::debug!(
+                "Including {} WAL batches for running process {} (since_batch_id: {:?})",
+                response.wal.as_ref().map_or(0, |w| w.len()),
+                process_id,
+                query.since_batch_id
+            );
+        }
+    }
+
     Ok(ResponseJson(ApiResponse {
         success: true,
-        data: Some(normalized_conversation),
+        data: Some(response),
         message: None,
     }))
 }

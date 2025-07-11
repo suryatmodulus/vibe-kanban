@@ -288,6 +288,7 @@ impl ClaudeExecutor {
     /// Convert absolute paths to relative paths based on worktree path
     fn make_path_relative(&self, path: &str, worktree_path: &str) -> String {
         let path_obj = Path::new(path);
+        let worktree_path_obj = Path::new(worktree_path);
 
         tracing::debug!("Making path relative: {} -> {}", path, worktree_path);
 
@@ -297,13 +298,79 @@ impl ClaudeExecutor {
         }
 
         // Try to make path relative to the worktree path
-        let worktree_path_obj = Path::new(worktree_path);
-        if let Ok(relative_path) = path_obj.strip_prefix(worktree_path_obj) {
-            return relative_path.to_string_lossy().to_string();
-        }
+        match path_obj.strip_prefix(worktree_path_obj) {
+            Ok(relative_path) => {
+                let result = relative_path.to_string_lossy().to_string();
+                tracing::debug!("Successfully made relative: '{}' -> '{}'", path, result);
+                result
+            }
+            Err(_) => {
+                // Handle macOS symlink issue: /private/var vs /var
+                let (normalized_path, normalized_worktree) =
+                    self.normalize_macos_paths(path, worktree_path);
+                let normalized_path_obj = Path::new(&normalized_path);
+                let normalized_worktree_obj = Path::new(&normalized_worktree);
 
-        // If we can't make it relative, return the original path
-        path.to_string()
+                tracing::debug!(
+                    "Trying macOS path normalization: '{}' -> '{}', '{}' -> '{}'",
+                    path,
+                    normalized_path,
+                    worktree_path,
+                    normalized_worktree
+                );
+
+                match normalized_path_obj.strip_prefix(normalized_worktree_obj) {
+                    Ok(relative_path) => {
+                        let result = relative_path.to_string_lossy().to_string();
+                        tracing::debug!(
+                            "Successfully made relative with macOS normalization: '{}' -> '{}'",
+                            path,
+                            result
+                        );
+                        result
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to make path relative even with macOS normalization: '{}' relative to '{}', error: {}, returning original",
+                                      path, worktree_path, e);
+                        path.to_string()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Normalize macOS paths to handle /private/var vs /var symlink equivalence
+    fn normalize_macos_paths(&self, path: &str, worktree_path: &str) -> (String, String) {
+        let normalize_path = |p: &str| -> String {
+            if p.starts_with("/private/var/") {
+                p.replacen("/private/var/", "/var/", 1)
+            } else if p.starts_with("/var/") {
+                format!("/private{}", p)
+            } else {
+                p.to_string()
+            }
+        };
+
+        // Try both normalizations to handle either direction
+        let path_normalized = normalize_path(path);
+        let worktree_normalized = normalize_path(worktree_path);
+
+        tracing::debug!(
+            "macOS path normalization: path '{}' -> '{}', worktree '{}' -> '{}'",
+            path,
+            path_normalized,
+            worktree_path,
+            worktree_normalized
+        );
+
+        // Return the combination that might work
+        if path.starts_with("/private/") && !worktree_path.starts_with("/private/") {
+            (path_normalized, worktree_path.to_string())
+        } else if !path.starts_with("/private/") && worktree_path.starts_with("/private/") {
+            (path.to_string(), worktree_normalized)
+        } else {
+            (path_normalized, worktree_normalized)
+        }
     }
 
     fn generate_concise_content(
