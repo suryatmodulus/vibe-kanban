@@ -15,13 +15,17 @@ use crate::{
 };
 
 /// An executor that uses Claude CLI to process tasks
-pub struct ClaudeExecutor;
+pub struct ClaudeExecutor {
+    pub use_plan_mode: bool,
+}
 
 /// An executor that resumes a Claude session
 pub struct ClaudeFollowupExecutor {
     pub session_id: String,
     pub prompt: String,
+    pub use_plan_mode: bool,
 }
+
 
 #[async_trait]
 impl Executor for ClaudeExecutor {
@@ -56,7 +60,11 @@ Task title: {}"#,
         // Use shell command for cross-platform compatibility
         let (shell_cmd, shell_arg) = get_shell_command();
         // Pass prompt via stdin instead of command line to avoid shell escaping issues
-        let claude_command = "npx -y @anthropic-ai/claude-code@latest -p --dangerously-skip-permissions --verbose --output-format=stream-json";
+        let claude_command = if self.use_plan_mode {
+            "npx -y @anthropic-ai/claude-code@latest -p --permission-mode=plan --verbose --output-format=stream-json"
+        } else {
+            "npx -y @anthropic-ai/claude-code@latest -p --dangerously-skip-permissions --verbose --output-format=stream-json"
+        };
 
         let mut command = Command::new(shell_cmd);
         command
@@ -277,7 +285,7 @@ Task title: {}"#,
         Ok(NormalizedConversation {
             entries,
             session_id,
-            executor_type: "claude".to_string(),
+            executor_type: if self.use_plan_mode { "claudeplan".to_string() } else { "claude".to_string() },
             prompt: None,
             summary: None,
         })
@@ -320,6 +328,7 @@ impl ClaudeExecutor {
             ActionType::Search { query } => format!("`{}`", query),
             ActionType::WebFetch { url } => format!("`{}`", url),
             ActionType::TaskCreate { description } => description.clone(),
+            ActionType::PlanPresentation { plan } => format!("Plan: {}", plan.lines().next().unwrap_or("")).to_string(),
             ActionType::Other { description: _ } => {
                 // For other tools, try to extract key information or fall back to tool name
                 match tool_name.to_lowercase().as_str() {
@@ -490,6 +499,17 @@ impl ClaudeExecutor {
                     }
                 }
             }
+            "exit_plan_mode" => {
+                if let Some(plan) = input.get("plan").and_then(|p| p.as_str()) {
+                    ActionType::PlanPresentation {
+                        plan: plan.to_string(),
+                    }
+                } else {
+                    ActionType::Other {
+                        description: "Plan presentation".to_string(),
+                    }
+                }
+            }
             _ => ActionType::Other {
                 description: format!("Tool: {}", tool_name),
             },
@@ -508,10 +528,20 @@ impl Executor for ClaudeFollowupExecutor {
         // Use shell command for cross-platform compatibility
         let (shell_cmd, shell_arg) = get_shell_command();
         // Pass prompt via stdin instead of command line to avoid shell escaping issues
-        let claude_command = format!(
-            "npx -y @anthropic-ai/claude-code@latest -p --dangerously-skip-permissions --verbose --output-format=stream-json --resume={}",
-            self.session_id
-        );
+        
+        // For plan mode: if prompt is empty, switch to skip permissions mode
+        let use_plan_mode = self.use_plan_mode && !self.prompt.trim().is_empty();
+        let claude_command = if use_plan_mode {
+            format!(
+                "npx -y @anthropic-ai/claude-code@latest -p --permission-mode=plan --verbose --output-format=stream-json --resume={}",
+                self.session_id
+            )
+        } else {
+            format!(
+                "npx -y @anthropic-ai/claude-code@latest -p --dangerously-skip-permissions --verbose --output-format=stream-json --resume={}",
+                self.session_id
+            )
+        };
 
         let mut command = Command::new(shell_cmd);
         command
@@ -569,10 +599,12 @@ impl Executor for ClaudeFollowupExecutor {
         worktree_path: &str,
     ) -> Result<NormalizedConversation, String> {
         // Reuse the same logic as the main ClaudeExecutor
-        let main_executor = ClaudeExecutor;
+        let main_executor = ClaudeExecutor { use_plan_mode: self.use_plan_mode };
         main_executor.normalize_logs(logs, worktree_path)
     }
 }
+
+
 
 #[cfg(test)]
 mod tests {
@@ -580,7 +612,7 @@ mod tests {
 
     #[test]
     fn test_normalize_logs_ignores_result_type() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
         let logs = r#"{"type":"system","subtype":"init","cwd":"/private/tmp","session_id":"e988eeea-3712-46a1-82d4-84fbfaa69114","tools":[],"model":"claude-sonnet-4-20250514"}
 {"type":"assistant","message":{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"Hello world"}],"stop_reason":null},"session_id":"e988eeea-3712-46a1-82d4-84fbfaa69114"}
 {"type":"result","subtype":"success","is_error":false,"duration_ms":6059,"result":"Final result"}
@@ -606,7 +638,7 @@ mod tests {
 
     #[test]
     fn test_make_path_relative() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test with relative path (should remain unchanged)
         assert_eq!(
@@ -623,7 +655,7 @@ mod tests {
 
     #[test]
     fn test_todo_tool_content_extraction() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test TodoWrite with actual todo list
         let todo_input = serde_json::json!({
@@ -666,7 +698,7 @@ mod tests {
 
     #[test]
     fn test_todo_tool_empty_list() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test TodoWrite with empty todo list
         let empty_input = serde_json::json!({
@@ -687,7 +719,7 @@ mod tests {
 
     #[test]
     fn test_todo_tool_no_todos_field() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test TodoWrite with no todos field
         let no_todos_input = serde_json::json!({
@@ -708,7 +740,7 @@ mod tests {
 
     #[test]
     fn test_glob_tool_content_extraction() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test Glob with pattern and path
         let glob_input = serde_json::json!({
@@ -730,7 +762,7 @@ mod tests {
 
     #[test]
     fn test_glob_tool_pattern_only() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test Glob with pattern only
         let glob_input = serde_json::json!({
@@ -751,7 +783,7 @@ mod tests {
 
     #[test]
     fn test_ls_tool_content_extraction() {
-        let executor = ClaudeExecutor;
+        let executor = ClaudeExecutor { use_plan_mode: false };
 
         // Test LS with path
         let ls_input = serde_json::json!({

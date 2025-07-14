@@ -11,6 +11,7 @@ import type {
 } from 'shared/types.ts';
 import { TaskDetailsContext } from '@/components/context/taskDetailsContext.ts';
 import DisplayConversationEntry from '@/components/tasks/TaskDetails/DisplayConversationEntry.tsx';
+import { PlanApprovalUI } from '@/components/tasks/TaskDetails/PlanApprovalUI.tsx';
 
 interface NormalizedConversationViewerProps {
   executionProcess: ExecutionProcess;
@@ -306,6 +307,9 @@ export function NormalizedConversationViewer({
           />
         ))}
       </div>
+      
+      {/* Plan approval UI - always at the bottom */}
+      <PlanApprovalUI conversation={conversation} />
     </div>
   );
 }

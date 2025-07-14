@@ -620,6 +620,21 @@ impl TaskAttempt {
         .await
     }
 
+    pub async fn start_followup_execution_with_executor(
+        pool: &SqlitePool,
+        app_state: &crate::app_state::AppState,
+        attempt_id: Uuid,
+        task_id: Uuid,
+        project_id: Uuid,
+        prompt: &str,
+        override_executor: Option<crate::executor::ExecutorConfig>,
+    ) -> Result<Uuid, TaskAttemptError> {
+        ProcessService::start_followup_execution_with_executor(
+            pool, app_state, attempt_id, task_id, project_id, prompt, override_executor,
+        )
+        .await
+    }
+
     /// Ensure worktree exists, recreating from branch if needed (cold task support)
     pub async fn ensure_worktree_exists(
         pool: &SqlitePool,

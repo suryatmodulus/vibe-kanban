@@ -69,6 +69,7 @@ export function TaskDetailsPanel({
     <>
       {!task || !isOpen ? null : (
         <TaskDetailsProvider
+          key={task.id}
           task={task}
           projectId={projectId}
           setShowEditorDialog={setShowEditorDialog}
@@ -89,6 +90,7 @@ export function TaskDetailsPanel({
                 onEditTask={onEditTask}
                 onDeleteTask={onDeleteTask}
               />
+
 
               <CollapsibleToolbar />
 

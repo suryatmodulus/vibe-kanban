@@ -19,6 +19,7 @@ import CurrentAttempt from '@/components/tasks/Toolbar/CurrentAttempt.tsx';
 const availableExecutors = [
   { id: 'echo', name: 'Echo' },
   { id: 'claude', name: 'Claude' },
+  { id: 'claudeplan', name: 'Claude Plan' },
   { id: 'amp', name: 'Amp' },
   { id: 'gemini', name: 'Gemini' },
   { id: 'opencode', name: 'OpenCode' },

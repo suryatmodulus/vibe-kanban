@@ -102,6 +102,7 @@ async fn handle_setup_delegation(app_state: &AppState, delegation_context: Deleg
                 task_id,
                 project_id,
                 prompt,
+                None, // No executor override needed
             )
             .await
             .map(|_| ())
@@ -707,15 +708,18 @@ pub async fn execution_monitor(app_state: AppState) {
                                 if let Ok(Some(task)) =
                                     Task::find_by_id(&app_state.db_pool, task_attempt.task_id).await
                                 {
-                                    if let Err(e) = Task::update_status(
-                                        &app_state.db_pool,
-                                        task.id,
-                                        task.project_id,
-                                        TaskStatus::InReview,
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!("Failed to update task status to InReview for orphaned attempt: {}", e);
+                                    // Only update status if task is not already Done
+                                    if task.status != TaskStatus::Done {
+                                        if let Err(e) = Task::update_status(
+                                            &app_state.db_pool,
+                                            task.id,
+                                            task.project_id,
+                                            TaskStatus::InReview,
+                                        )
+                                        .await
+                                        {
+                                            tracing::error!("Failed to update task status to InReview for orphaned attempt: {}", e);
+                                        }
                                     }
                                 }
                             }
@@ -870,18 +874,21 @@ async fn handle_setup_completion(
         {
             if let Ok(Some(task)) = Task::find_by_id(&app_state.db_pool, task_attempt.task_id).await
             {
-                if let Err(e) = Task::update_status(
-                    &app_state.db_pool,
-                    task.id,
-                    task.project_id,
-                    TaskStatus::InReview,
-                )
-                .await
-                {
-                    tracing::error!(
-                        "Failed to update task status to InReview after setup failure: {}",
-                        e
-                    );
+                // Only update status if task is not already Done
+                if task.status != TaskStatus::Done {
+                    if let Err(e) = Task::update_status(
+                        &app_state.db_pool,
+                        task.id,
+                        task.project_id,
+                        TaskStatus::InReview,
+                    )
+                    .await
+                    {
+                        tracing::error!(
+                            "Failed to update task status to InReview after setup failure: {}",
+                            e
+                        );
+                    }
                 }
             }
         }
@@ -1061,18 +1068,21 @@ async fn handle_coding_agent_completion(
                     .await;
 
                 // Update task status to InReview
-                if let Err(e) = Task::update_status(
-                    &app_state.db_pool,
-                    task.id,
-                    task.project_id,
-                    TaskStatus::InReview,
-                )
-                .await
-                {
-                    tracing::error!(
-                        "Failed to update task status to InReview for completed attempt: {}",
-                        e
-                    );
+                // Only update status if task is not already Done
+                if task.status != TaskStatus::Done {
+                    if let Err(e) = Task::update_status(
+                        &app_state.db_pool,
+                        task.id,
+                        task.project_id,
+                        TaskStatus::InReview,
+                    )
+                    .await
+                    {
+                        tracing::error!(
+                            "Failed to update task status to InReview for completed attempt: {}",
+                            e
+                        );
+                    }
                 }
             }
         }

@@ -10,12 +10,12 @@ use uuid::Uuid;
 
 use crate::{
     app_state::AppState,
-    executor::{ExecutorConfig, NormalizedConversation, NormalizedEntry, NormalizedEntryType},
+    executor::{ActionType, ExecutorConfig, NormalizedConversation, NormalizedEntry, NormalizedEntryType},
     models::{
         config::Config,
         execution_process::{ExecutionProcess, ExecutionProcessStatus, ExecutionProcessSummary},
         executor_session::ExecutorSession,
-        task::Task,
+        task::{Task, TaskStatus},
         task_attempt::{
             BranchStatus, CreateFollowUpAttempt, CreatePrParams, CreateTaskAttempt, TaskAttempt,
             TaskAttemptState, TaskAttemptStatus, WorktreeDiff,
@@ -44,6 +44,12 @@ pub struct FollowUpResponse {
     pub message: String,
     pub actual_attempt_id: Uuid,
     pub created_new_attempt: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ApprovePlanRequest {
+    pub approve: bool,
+    pub feedback: Option<String>,
 }
 
 pub async fn get_task_attempts(
@@ -1218,6 +1224,7 @@ pub async fn get_execution_process_normalized_logs(
             let executor_config = match executor_type {
                 "amp" => ExecutorConfig::Amp,
                 "claude" => ExecutorConfig::Claude,
+                "claudeplan" => ExecutorConfig::ClaudePlan,
                 "echo" => ExecutorConfig::Echo,
                 "gemini" => ExecutorConfig::Gemini,
                 "opencode" => ExecutorConfig::Opencode,
@@ -1264,6 +1271,42 @@ pub async fn get_execution_process_normalized_logs(
                         stdout_entries.len(),
                         process_id
                     );
+                    
+                    // Check if this is a claudeplan executor and contains a plan presentation
+                    if executor_type == "claudeplan" {
+                        for entry in &stdout_entries {
+                            if let NormalizedEntryType::ToolUse { action_type, .. } = &entry.entry_type {
+                                if let ActionType::PlanPresentation { .. } = action_type {
+                                    // Plan was presented, move task to InReview status (only if not already InReview)
+                                    if let Some(task_attempt) = TaskAttempt::find_by_id(&app_state.db_pool, process.task_attempt_id).await.ok().flatten() {
+                                        // Check current task status first
+                                        if let Ok(Some(task)) = Task::find_by_id(&app_state.db_pool, task_attempt.task_id).await {
+                                            // Only update to InReview if task is not already InReview and not Done
+                                            if task.status != TaskStatus::InReview && task.status != TaskStatus::Done {
+                                                if let Err(e) = Task::update_status(
+                                                    &app_state.db_pool,
+                                                    task_attempt.task_id,
+                                                    project_id,
+                                                    TaskStatus::InReview,
+                                                ).await {
+                                                    tracing::error!(
+                                                        "Failed to update task status to InReview for plan presentation: {}",
+                                                        e
+                                                    );
+                                                } else {
+                                                    tracing::info!(
+                                                        "Task {} moved to InReview status after plan presentation",
+                                                        task_attempt.task_id
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1341,6 +1384,168 @@ pub async fn get_execution_process_normalized_logs(
     }))
 }
 
+pub async fn approve_plan(
+    Path((project_id, task_id, attempt_id)): Path<(Uuid, Uuid, Uuid)>,
+    State(app_state): State<AppState>,
+    Json(request): Json<ApprovePlanRequest>,
+) -> Result<ResponseJson<ApiResponse<FollowUpResponse>>, StatusCode> {
+    // Verify task attempt exists and belongs to the correct task
+    match TaskAttempt::exists_for_task(&app_state.db_pool, attempt_id, task_id, project_id).await {
+        Ok(false) => return Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            tracing::error!("Failed to check task attempt existence: {}", e);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Ok(true) => {}
+    }
+
+    if request.approve {
+        // Plan approved - extract plan content and create new task
+        
+        // First, get the current task to extract plan content
+        let current_task = match Task::find_by_id(&app_state.db_pool, task_id).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return Err(StatusCode::NOT_FOUND),
+            Err(e) => {
+                tracing::error!("Failed to fetch current task: {}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
+        // Find the plan content from the execution process
+        let execution_processes = match ExecutionProcess::find_by_task_attempt_id(&app_state.db_pool, attempt_id).await {
+            Ok(processes) => processes,
+            Err(e) => {
+                tracing::error!("Failed to fetch execution processes: {}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
+        // Find the claudeplan process
+        let claudeplan_process = execution_processes
+            .iter()
+            .find(|p| p.executor_type.as_deref() == Some("claudeplan"))
+            .ok_or_else(|| {
+                tracing::error!("No claudeplan process found for task attempt");
+                StatusCode::NOT_FOUND
+            })?;
+        
+        // Get the normalized conversation to extract plan content
+        let executor_config = ExecutorConfig::ClaudePlan;
+        let executor = executor_config.create_executor();
+        
+        let working_dir_path = match std::fs::canonicalize(&claudeplan_process.working_directory) {
+            Ok(canonical_path) => canonical_path.to_string_lossy().to_string(),
+            Err(_) => claudeplan_process.working_directory.clone(),
+        };
+        
+        let normalized_conversation = match executor.normalize_logs(
+            &claudeplan_process.stdout.clone().unwrap_or_default(),
+            &working_dir_path
+        ) {
+            Ok(conv) => conv,
+            Err(e) => {
+                tracing::error!("Failed to normalize logs: {}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
+        // Extract plan content from conversation
+        let plan_content = normalized_conversation
+            .entries
+            .iter()
+            .find_map(|entry| {
+                if let NormalizedEntryType::ToolUse { action_type, .. } = &entry.entry_type {
+                    if let ActionType::PlanPresentation { plan } = action_type {
+                        Some(plan.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                tracing::error!("No plan content found in conversation");
+                StatusCode::NOT_FOUND
+            })?;
+        
+        // Create new task with plan content
+        use crate::models::task::CreateTask;
+        let new_task_id = Uuid::new_v4();
+        let create_task_data = CreateTask {
+            project_id,
+            title: format!("Execute Plan: {}", current_task.title),
+            description: Some(plan_content),
+        };
+        
+        let new_task = match Task::create(&app_state.db_pool, &create_task_data, new_task_id).await {
+            Ok(task) => task,
+            Err(e) => {
+                tracing::error!("Failed to create new task: {}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
+        // Mark original task as completed
+        if let Err(e) = Task::update_status(
+            &app_state.db_pool,
+            task_id,
+            project_id,
+            TaskStatus::Done,
+        )
+        .await
+        {
+            tracing::error!("Failed to update original task status to Done: {}", e);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        } else {
+            tracing::info!("Original task {} marked as Done after plan approval", task_id);
+        }
+        
+        Ok(ResponseJson(ApiResponse {
+            success: true,
+            data: Some(FollowUpResponse {
+                message: format!("Plan approved and new task created: {}", new_task.title),
+                actual_attempt_id: new_task_id, // Return the new task ID
+                created_new_attempt: true,
+            }),
+            message: Some("Plan approved and new task created".to_string()),
+        }))
+    } else {
+        // Plan declined - provide feedback and stay in plan mode
+        let feedback_prompt = request.feedback.unwrap_or_else(|| "Please revise the plan.".to_string());
+        
+        match TaskAttempt::start_followup_execution(
+            &app_state.db_pool,
+            &app_state,
+            attempt_id,
+            task_id,
+            project_id,
+            &feedback_prompt,
+        )
+        .await
+        {
+            Ok(actual_attempt_id) => {
+                let created_new_attempt = actual_attempt_id != attempt_id;
+                
+                Ok(ResponseJson(ApiResponse {
+                    success: true,
+                    data: Some(FollowUpResponse {
+                        message: "Plan declined, feedback provided".to_string(),
+                        actual_attempt_id,
+                        created_new_attempt,
+                    }),
+                    message: Some("Plan declined with feedback".to_string()),
+                }))
+            }
+            Err(e) => {
+                tracing::error!("Failed to start follow-up execution for plan decline: {}", e);
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
+    }
+}
+
 pub fn task_attempts_router() -> Router<AppState> {
     use axum::routing::post;
 
@@ -1413,5 +1618,9 @@ pub fn task_attempts_router() -> Router<AppState> {
         .route(
             "/projects/:project_id/tasks/:task_id/attempts/:attempt_id",
             get(get_task_attempt_execution_state),
+        )
+        .route(
+            "/projects/:project_id/tasks/:task_id/attempts/:attempt_id/approve-plan",
+            post(approve_plan),
         )
 }

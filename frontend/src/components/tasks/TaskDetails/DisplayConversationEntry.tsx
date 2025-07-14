@@ -78,6 +78,9 @@ const getEntryIcon = (entryType: NormalizedEntryType) => {
     if (action_type.action === 'task_create') {
       return <Plus className="h-4 w-4 text-teal-600" />;
     }
+    if (action_type.action === 'plan_presentation') {
+      return <CheckSquare className="h-4 w-4 text-blue-600" />;
+    }
     return <Settings className="h-4 w-4 text-gray-600" />;
   }
   return <Settings className="h-4 w-4 text-gray-400" />;
@@ -269,9 +272,13 @@ function DisplayConversationEntry({ entry, index, diffDeletable }: Props) {
     });
   };
 
+
   const isErrorMessage = entry.entry_type.type === 'error_message';
   const isExpanded = expandedErrors.has(index);
   const hasMultipleLines = isErrorMessage && entry.content.includes('\n');
+  
+  // Note: Plan approval UI is now handled separately in the conversation viewer
+  // to ensure it stays at the bottom regardless of new log entries
   const isFileModification = useMemo(
     () => isFileModificationToolCall(entry.entry_type),
     [entry.entry_type]
@@ -361,6 +368,7 @@ function DisplayConversationEntry({ entry, index, diffDeletable }: Props) {
           )}
         </div>
       </div>
+
 
       {/* Render incremental diff card inline after file modification entries */}
       {shouldShowDiff && incrementalDiff && (

@@ -67,8 +67,12 @@ impl ProcessService {
                         .and_then(|p| p.get("prompt"))
                         .and_then(|p| p.as_str())
                         .unwrap_or("");
+                    let override_executor = operation_params
+                        .as_ref()
+                        .and_then(|p| p.get("override_executor"))
+                        .and_then(|e| serde_json::from_value(e.clone()).ok());
                     Self::start_followup_execution_direct(
-                        pool, app_state, attempt_id, task_id, project_id, prompt,
+                        pool, app_state, attempt_id, task_id, project_id, prompt, override_executor,
                     )
                     .await
                     .map(|_| ())
@@ -318,6 +322,21 @@ impl ProcessService {
         project_id: Uuid,
         prompt: &str,
     ) -> Result<Uuid, TaskAttemptError> {
+        Self::start_followup_execution_with_executor(
+            pool, app_state, attempt_id, task_id, project_id, prompt, None,
+        )
+        .await
+    }
+
+    pub async fn start_followup_execution_with_executor(
+        pool: &SqlitePool,
+        app_state: &crate::app_state::AppState,
+        attempt_id: Uuid,
+        task_id: Uuid,
+        project_id: Uuid,
+        prompt: &str,
+        override_executor: Option<crate::executor::ExecutorConfig>,
+    ) -> Result<Uuid, TaskAttemptError> {
         use crate::models::task::{Task, TaskStatus};
 
         // Get the current task attempt to check if worktree is deleted
@@ -350,7 +369,8 @@ impl ProcessService {
 
         // Use automatic setup logic with followup parameters
         let operation_params = serde_json::json!({
-            "prompt": prompt
+            "prompt": prompt,
+            "override_executor": override_executor
         });
 
         Self::auto_setup_and_execute(
@@ -375,6 +395,7 @@ impl ProcessService {
         task_id: Uuid,
         project_id: Uuid,
         prompt: &str,
+        override_executor: Option<crate::executor::ExecutorConfig>,
     ) -> Result<Uuid, TaskAttemptError> {
         // Ensure worktree exists (recreate if needed for cold task support)
         // This will resurrect the worktree at the exact same path for session continuity
@@ -415,27 +436,32 @@ impl ProcessService {
                     )
                 })?;
 
-        // Determine the executor config from the stored executor_type
-        let executor_config = match most_recent_coding_agent.executor_type.as_deref() {
-            Some("claude") => crate::executor::ExecutorConfig::Claude,
-            Some("amp") => crate::executor::ExecutorConfig::Amp,
-            Some("gemini") => crate::executor::ExecutorConfig::Gemini,
-            Some("echo") => crate::executor::ExecutorConfig::Echo,
-            Some("opencode") => crate::executor::ExecutorConfig::Opencode,
-            _ => {
-                tracing::error!(
-                    "Invalid or missing executor type '{}' for execution process {} (task attempt {})",
-                    most_recent_coding_agent.executor_type.as_deref().unwrap_or("None"),
-                    most_recent_coding_agent.id,
-                    attempt_id
-                );
-                return Err(TaskAttemptError::ValidationError(format!(
-                    "Invalid executor type for follow-up: {}",
-                    most_recent_coding_agent
-                        .executor_type
-                        .as_deref()
-                        .unwrap_or("None")
-                )));
+        // Determine the executor config - use override if provided, otherwise from stored executor_type
+        let executor_config = if let Some(override_config) = override_executor {
+            override_config
+        } else {
+            match most_recent_coding_agent.executor_type.as_deref() {
+                Some("claude") => crate::executor::ExecutorConfig::Claude,
+                Some("claudeplan") => crate::executor::ExecutorConfig::ClaudePlan,
+                Some("amp") => crate::executor::ExecutorConfig::Amp,
+                Some("gemini") => crate::executor::ExecutorConfig::Gemini,
+                Some("echo") => crate::executor::ExecutorConfig::Echo,
+                Some("opencode") => crate::executor::ExecutorConfig::Opencode,
+                _ => {
+                    tracing::error!(
+                        "Invalid or missing executor type '{}' for execution process {} (task attempt {})",
+                        most_recent_coding_agent.executor_type.as_deref().unwrap_or("None"),
+                        most_recent_coding_agent.id,
+                        attempt_id
+                    );
+                    return Err(TaskAttemptError::ValidationError(format!(
+                        "Invalid executor type for follow-up: {}",
+                        most_recent_coding_agent
+                            .executor_type
+                            .as_deref()
+                            .unwrap_or("None")
+                    )));
+                }
             }
         };
 
@@ -638,6 +664,7 @@ impl ProcessService {
     fn resolve_executor_config(executor_name: &Option<String>) -> crate::executor::ExecutorConfig {
         match executor_name.as_ref().map(|s| s.as_str()) {
             Some("claude") => crate::executor::ExecutorConfig::Claude,
+            Some("claudeplan") => crate::executor::ExecutorConfig::ClaudePlan,
             Some("amp") => crate::executor::ExecutorConfig::Amp,
             Some("gemini") => crate::executor::ExecutorConfig::Gemini,
             Some("opencode") => crate::executor::ExecutorConfig::Opencode,
@@ -670,6 +697,7 @@ impl ProcessService {
                 let executor_type_str = match config {
                     crate::executor::ExecutorConfig::Echo => "echo",
                     crate::executor::ExecutorConfig::Claude => "claude",
+                    crate::executor::ExecutorConfig::ClaudePlan => "claudeplan",
                     crate::executor::ExecutorConfig::Amp => "amp",
                     crate::executor::ExecutorConfig::Gemini => "gemini",
                     crate::executor::ExecutorConfig::Opencode => "opencode",
@@ -684,6 +712,7 @@ impl ProcessService {
                 let executor_type_str = match config {
                     crate::executor::ExecutorConfig::Echo => "echo",
                     crate::executor::ExecutorConfig::Claude => "claude",
+                    crate::executor::ExecutorConfig::ClaudePlan => "claudeplan",
                     crate::executor::ExecutorConfig::Amp => "amp",
                     crate::executor::ExecutorConfig::Gemini => "gemini",
                     crate::executor::ExecutorConfig::Opencode => "opencode",
@@ -811,6 +840,18 @@ impl ProcessService {
                             Box::new(ClaudeFollowupExecutor {
                                 session_id: sid.clone(),
                                 prompt: prompt.clone(),
+                                use_plan_mode: false,
+                            })
+                        } else {
+                            return Err(TaskAttemptError::TaskNotFound); // No session ID for followup
+                        }
+                    }
+                    crate::executor::ExecutorConfig::ClaudePlan => {
+                        if let Some(sid) = session_id {
+                            Box::new(ClaudeFollowupExecutor {
+                                session_id: sid.clone(),
+                                prompt: prompt.clone(),
+                                use_plan_mode: true, // Always start in plan mode for ClaudePlan
                             })
                         } else {
                             return Err(TaskAttemptError::TaskNotFound); // No session ID for followup
